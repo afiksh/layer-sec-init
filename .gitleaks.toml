@@ -1,0 +1,187 @@
+# =============================================================================
+# Layer Security — Secret Detection Rules
+# =============================================================================
+# This file tells Gitleaks (the scanning engine) WHAT to look for and WHAT to
+# ignore. The same file is used by all three protection points:
+#
+#   1. The full-repo scanner        (scripts/scan-repo.sh)
+#   2. The developer pre-commit hook (hooks/pre-commit)
+#   3. The GitHub Actions gate       (github/workflows/secret-gate.yml)
+#
+# One rules file everywhere = the local check and the server check always
+# agree with each other.
+#
+# HOW DETECTION WORKS (plain English):
+#   - Every secret provider (AWS, GitHub, Stripe, OpenAI...) issues keys with
+#     a recognizable shape, e.g. AWS keys start with "AKIA". Gitleaks ships
+#     with 150+ built-in patterns for these shapes.
+#   - "useDefault = true" below turns ALL of those built-in patterns on.
+#   - The [[rules]] sections after it ADD our own extra patterns for things
+#     the defaults are weaker on (committed .env files, database passwords
+#     inside connection URLs, hardcoded passwords).
+#   - The [[allowlists]] section prevents false alarms on files that look
+#     suspicious but are known-safe (lock files, .env.example templates...).
+# =============================================================================
+
+title = "Layer Security secret-detection config"
+
+[extend]
+# Start from the full built-in Gitleaks ruleset (~150 rules covering AWS,
+# GCP, Azure, GitHub, GitLab, Slack, Stripe, Twilio, SendGrid, OpenAI,
+# private keys, JWTs, and many more) and extend it below.
+useDefault = true
+
+# -----------------------------------------------------------------------------
+# CUSTOM RULE 1: a real .env file was committed
+# -----------------------------------------------------------------------------
+# .env files exist precisely to hold secrets OUTSIDE of git. If one is being
+# committed, that is almost always a mistake — flag the whole file.
+# Template files (.env.example etc.) are excluded by the allowlist below.
+[[rules]]
+id = "layer-security-dotenv-file"
+description = "A .env file (which is meant to hold secrets locally) is being committed to git"
+path = '''(^|/)\.env(\.[A-Za-z0-9_.-]+)?$'''
+
+[[rules.allowlists]]
+paths = [
+    '''(^|/)\.env\.(example|sample|template|dist|defaults|test|schema)$''',
+    '''(^|/)\.env\.example\..*$''',
+]
+
+# -----------------------------------------------------------------------------
+# CUSTOM RULE 2: password embedded in a connection URL
+# -----------------------------------------------------------------------------
+# Catches things like:  postgres://admin:SuperSecret99@db.company.com/prod
+# The password is the part between ":" and "@". Placeholders such as
+# ${DB_PASSWORD}, {{password}}, %s, <password> are allowed (they are not
+# real secrets — they get substituted at runtime).
+[[rules]]
+id = "layer-security-connection-string-password"
+description = "Real password embedded inside a database/service connection URL"
+regex = '''(?i)\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqps?|mssql|clickhouse|neo4j|ftp|sftp)://[^\s:@/'"]{1,64}:([^\s@/'"]{3,128})@[A-Za-z0-9]'''
+secretGroup = 1
+entropy = 1.5
+keywords = [
+    "postgres://", "postgresql://", "mysql://", "mariadb://", "mongodb",
+    "redis://", "rediss://", "amqp://", "amqps://", "mssql://",
+    "clickhouse://", "neo4j://", "ftp://", "sftp://",
+]
+
+[[rules.allowlists]]
+# If the "password" part is clearly a placeholder, do not alarm.
+regexTarget = "secret"
+regexes = [
+    '''^\$''',            # $VAR, ${VAR}, $(command)
+    '''^\{\{''',          # {{ template }}
+    '''^%[sv(]''',        # %s, %v, %(name)s format strings
+    '''^<[^>]+>$''',      # <your-password-here>
+    '''^\[[^\]]+\]$''',   # [password]
+]
+stopwords = [
+    "password", "passwd", "changeme", "example", "placeholder", "secret",
+    "xxxxx", "yourpass", "mypassword", "test1234", "dummy",
+]
+
+# -----------------------------------------------------------------------------
+# CUSTOM RULE 3: hardcoded password assignment
+# -----------------------------------------------------------------------------
+# Catches things like:  DB_PASSWORD = "Tr0ub4dor&3"   or   pwd: 'hunter22x'
+# Only fires when the value is quoted, 8+ characters, and not an obvious
+# placeholder — this keeps false alarms low while catching the real mistakes.
+[[rules]]
+id = "layer-security-hardcoded-password"
+description = "Password hardcoded in source code (should come from an environment variable or secret manager instead)"
+regex = '''(?i)(?:password|passwd|pwd|db_pass|database_password|admin_pass|root_pass|smtp_pass(?:word)?)[a-z0-9_]*\s*[:=]\s*["']([^"'\s]{8,64})["']'''
+secretGroup = 1
+entropy = 2.0
+keywords = ["password", "passwd", "pwd", "db_pass", "admin_pass", "root_pass", "smtp_pass"]
+
+[[rules.allowlists]]
+regexTarget = "secret"
+regexes = [
+    '''^\$''',                          # ${VAR} / $VAR
+    '''^\{\{''',                        # {{ template }}
+    '''^%[sv(]''',                      # format strings
+    '''^<[^>]+>$''',                    # <placeholder>
+    '''(?i)os\.environ|process\.env|getenv|config\[''',  # reading from env, not a literal
+    '''^\*+$''',                        # ******
+    '''^x+$|^X+$''',                    # xxxxxxxx
+]
+stopwords = [
+    "password", "changeme", "change_me", "change-me", "example", "sample",
+    "placeholder", "yourpassword", "your_password", "your-password",
+    "notrealpassword", "fakepassword", "dummypassword", "testpassword",
+    "supersecret",
+]
+
+# -----------------------------------------------------------------------------
+# CUSTOM RULE 4: Anthropic (Claude) API key
+# -----------------------------------------------------------------------------
+# Gitleaks 8.30.1 ships NO built-in rule for Anthropic keys, and the dashes in
+# the real "sk-ant-api03-..." format defeat the generic high-entropy detector
+# (it stops at the dashes), so a leaked Claude key would slip through unseen.
+# This rule closes that gap. Matches sk-ant-api03-... and sk-ant-admin01-...
+[[rules]]
+id = "layer-security-anthropic-api-key"
+description = "Anthropic (Claude) API key — sk-ant-..."
+regex = '''sk-ant-[a-z0-9]+-[A-Za-z0-9_-]{20,}'''
+keywords = ["sk-ant-"]
+
+# -----------------------------------------------------------------------------
+# CUSTOM RULE 5: OpenAI project / service-account / admin key
+# -----------------------------------------------------------------------------
+# The built-in openai rule only matches the classic "sk-...T3BlbkFJ..." shape.
+# Newer project keys (sk-proj-...), service-account keys (sk-svcacct-...) and
+# admin keys (sk-admin-...) only tripped the generic rule (HIGH). This upgrades
+# them to a named provider rule so they are classified CRITICAL like the rest.
+[[rules]]
+id = "layer-security-openai-project-key"
+description = "OpenAI project / service-account / admin key — sk-proj-…, sk-svcacct-…, sk-admin-…"
+regex = '''sk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,}'''
+keywords = ["sk-proj-", "sk-svcacct-", "sk-admin-"]
+
+# -----------------------------------------------------------------------------
+# GLOBAL ALLOWLIST — files we never alarm on
+# -----------------------------------------------------------------------------
+# These files routinely contain long random-looking strings (dependency
+# checksums, minified code) that are NOT secrets. Skipping them removes the
+# most common sources of false alarms.
+#
+# SECURITY NOTE: entries here create blind spots — a secret inside an
+# allowlisted path is invisible to every layer. So we only list (a) exact
+# well-known lock-file names and (b) generated content INSIDE recognized
+# build/dependency folders. Never allowlist a bare extension like `\.svg$`
+# or `\.min\.js$` — renaming a file would then hide secrets from the gate.
+#
+# Known engine limitation: gitleaks' built-in defaults (which we extend and
+# cannot subtract from) skip binary/image extensions incl. .svg, .jpg, .pdf,
+# .zip. A secret pasted into such a file is not scanned. This is an upstream
+# tradeoff; the realistic accidental-leak risk there is very low, and someone
+# *deliberately* hiding secrets can defeat any content scanner anyway.
+[[allowlists]]
+description = "Dependency lock files, build artifacts and vendored code (checksums, not secrets)"
+paths = [
+    '''(^|/)package-lock\.json$''',
+    '''(^|/)yarn\.lock$''',
+    '''(^|/)pnpm-lock\.yaml$''',
+    '''(^|/)composer\.lock$''',
+    '''(^|/)Gemfile\.lock$''',
+    '''(^|/)go\.sum$''',
+    '''(^|/)poetry\.lock$''',
+    '''(^|/)uv\.lock$''',
+    '''(^|/)Pipfile\.lock$''',
+    '''(^|/)Cargo\.lock$''',
+    '''(^|/)node_modules/''',
+    '''(^|/)vendor/''',
+    '''(^|/)(dist|build|\.next|out)/.*\.(min\.js|min\.css|js\.map|css\.map)$''',
+    '''(^|/)\.git/''',
+]
+
+# NOTE — how to silence a single false alarm without weakening the rules:
+#   1. Preferred: add the finding's "fingerprint" (shown in every report and
+#      every alert email) as one line in a .gitleaksignore file at the repo
+#      root. Fingerprints contain NO secret material, so committing that file
+#      is safe.
+#   2. For a line of code that is a deliberate example, append the comment:
+#      gitleaks:allow
+#      to that exact line.

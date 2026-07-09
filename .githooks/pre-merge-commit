@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# =============================================================================
+# Layer Security — pre-merge-commit hook
+# =============================================================================
+# Git does NOT run the pre-commit hook for a clean, automatic `git merge` —
+# it runs THIS hook instead. Without it, merging a branch that contains a
+# secret would silently write that secret into the local branch.
+# It simply runs the exact same scan as the pre-commit hook.
+# Installed by scripts/install-protection.sh
+# =============================================================================
+exec "$(dirname "$0")/pre-commit"

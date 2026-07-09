@@ -1,0 +1,26 @@
+# Layer Security — the SECURITY OWNERS of this repository.
+#
+# List the GitHub USERNAMES (the "@" is optional), one per line or
+# comma-separated. Lines starting with "#" are comments and are ignored.
+#
+# Being on this list means two things:
+#
+#   1. YOU GET THE ALERTS. When the gate blocks a secret (or the weekly
+#      history scan finds one), it opens a GitHub Issue and @-mentions these
+#      people. GitHub then emails each of them for free — no SMTP, no
+#      password, no API key. Make sure each person's GitHub notification
+#      settings allow email on @-mentions (that is the default), and that
+#      their GitHub account email is the address where they want the alert.
+#
+#   2. ONLY YOU CAN APPROVE EXCEPTIONS. The gate blocks anyone NOT on this
+#      list from (a) changing the protection files (.gitleaksignore,
+#      .gitleaks.toml, .github/, .githooks/) or (b) adding a `gitleaks:allow`
+#      self-approval comment to code. To allow a specific flagged finding,
+#      a person on this list adds its fingerprint to .gitleaksignore
+#      (the alert email contains the exact line to copy).
+#
+# Example:
+#   a-teammate
+#   b-teammate
+
+afiksh

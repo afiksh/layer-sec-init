@@ -1,0 +1,193 @@
+# =============================================================================
+# Layer Security — LAYER 1 on demand: full-history secret scan (manager-run)
+# =============================================================================
+# This runs ONLY when the manager starts it (repo → Actions → "🔎 History
+# Scan" → Run workflow — or `gh workflow run history-scan.yml`). It walks
+# EVERY commit ever made, on EVERY branch of this repository — old commits,
+# deleted files, merges, un-merged pull-request branches — and alerts the
+# security owners if any secret exists anywhere in the past.
+#
+# It uses the same rules (.gitleaks.toml), the same private alerting
+# (issue in the security repo → email), and the same "silent log" policy:
+# the run log stays generic; details go only to the owners' alert. If the
+# same secrets are still there on the next run, the alert issue gets a fresh
+# comment (= a fresh email) — un-rotated secrets keep nagging.
+#
+# THIS AUDIT ONLY NOTIFIES. It never blocks, never fails the run because of
+# findings, and never changes anything in the repository — the manager gets
+# the alert and decides. (The run only goes red if the scan itself could not
+# execute — that is a malfunction, not a finding.)
+#
+# Optional date window: fill "since" / "until" (YYYY-MM-DD) to audit only the
+# commits made in that period — e.g. "what entered the repo last quarter?".
+# =============================================================================
+
+name: "🔎 History Scan"
+
+on:
+  workflow_dispatch:          # runs ONLY when the manager clicks "Run workflow"
+    inputs:
+      since:
+        description: "Only scan commits from this date (YYYY-MM-DD). Empty = the very first commit."
+        required: false
+        default: ""
+      until:
+        description: "Only scan commits up to this date (YYYY-MM-DD). Empty = today."
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  history-scan:
+    name: Scan the entire git history for secrets
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out code with full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Fetch every branch (secrets hide on un-merged branches too)
+        run: git fetch origin '+refs/heads/*:refs/remotes/origin/*' --prune
+
+      - name: Install gitleaks (pinned version, checksum-verified)
+        run: |
+          set -euo pipefail
+          VERSION="8.30.1"
+          SHA256="551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+          curl -sSfL -o gitleaks.tar.gz \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${VERSION}/gitleaks_${VERSION}_linux_x64.tar.gz"
+          echo "${SHA256}  gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf gitleaks.tar.gz gitleaks
+          sudo install gitleaks /usr/local/bin/gitleaks
+          gitleaks version
+
+      - name: Scan every commit on every branch
+        id: scan
+        env:
+          SINCE: ${{ github.event.inputs.since }}
+          UNTIL: ${{ github.event.inputs.until }}
+        run: |
+          set -euo pipefail
+          ARGS=(--report-format json --report-path gitleaks-report.json
+                --exit-code 2 --redact=85 --no-banner
+                --max-target-megabytes 25)
+          if [ -f .gitleaks.toml ]; then
+            ARGS+=(--config .gitleaks.toml)
+          fi
+
+          # Optional date window (manual runs only). Validated strictly so the
+          # values can never smuggle extra git options into the command.
+          # We use bash's own regex match ([[ =~ ]]) rather than `grep`: grep
+          # matches line-by-line, so a value like "2020-01-01\n--all" (a
+          # newline injected through the input) would PASS a grep check on its
+          # first line and then inject "--all" as a git option. bash's `=~`
+          # anchors ^…$ to the whole string, so an embedded newline fails.
+          LOG_OPTS="--full-history --all --diff-merges=first-parent"
+          DATE_RE='^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
+          for v in "$SINCE" "$UNTIL"; do
+            if [ -n "$v" ] && ! [[ "$v" =~ $DATE_RE ]]; then
+              echo "::error::Dates must look like YYYY-MM-DD (got: $v)"
+              exit 1
+            fi
+          done
+          # A backwards window (since after until) would silently scan zero
+          # commits and be reported "clean" — a false all-clear. Reject it.
+          if [ -n "$SINCE" ] && [ -n "$UNTIL" ] && [ "$SINCE" \> "$UNTIL" ]; then
+            echo "::error::'since' ($SINCE) is after 'until' ($UNTIL) — that window is empty."
+            exit 1
+          fi
+          [ -n "$SINCE" ] && LOG_OPTS="$LOG_OPTS --since=$SINCE"
+          [ -n "$UNTIL" ] && LOG_OPTS="$LOG_OPTS --until=$UNTIL"
+          echo "Scanning window: ${SINCE:-beginning} → ${UNTIL:-today}"
+
+          # Warn (do not fail) if a valid window simply matched no commits, so
+          # a green "clean" result is never mistaken for "the window was
+          # scanned and found nothing" when in fact nothing was in range.
+          if [ -n "$SINCE" ] || [ -n "$UNTIL" ]; then
+            RANGE_ARGS="--all"
+            [ -n "$SINCE" ] && RANGE_ARGS="$RANGE_ARGS --since=$SINCE"
+            [ -n "$UNTIL" ] && RANGE_ARGS="$RANGE_ARGS --until=$UNTIL"
+            COUNT="$(git rev-list --count $RANGE_ARGS 2>/dev/null || echo 0)"
+            echo "Commits in the selected window: $COUNT"
+            if [ "$COUNT" = "0" ]; then
+              echo "::warning::The selected date window contains NO commits — a 'clean' result here means nothing was scanned, not that the repo is clean."
+            fi
+          fi
+
+          # Silent on purpose: the log must not reveal what was found.
+          set +e
+          gitleaks git "${ARGS[@]}" \
+            --log-opts="$LOG_OPTS" \
+            . > scan-output.log 2>&1
+          STATUS=$?
+          set -e
+
+          # FAIL LOUD ON MALFUNCTION: gitleaks exits 0 even when git rejects
+          # its arguments, having scanned nothing. A "clean" result that
+          # scanned zero commits is not a result.
+          if grep -qiE 'fatal:|invalid revision range|stderr is not empty' scan-output.log; then
+            cat scan-output.log
+            echo "::error::The history scan could not run (git rejected the scan arguments). No result was produced."
+            exit 1
+          fi
+
+          if [ "$STATUS" -eq 2 ]; then
+            echo "leaks=true" >> "$GITHUB_OUTPUT"
+            echo "Scan finished."
+          elif [ "$STATUS" -eq 0 ]; then
+            echo "leaks=false" >> "$GITHUB_OUTPUT"
+            echo "Scan finished: the scanned history is clean. ✅"
+          else
+            cat scan-output.log
+            echo "::error::gitleaks crashed (exit $STATUS) — the history scan could not run"
+            exit "$STATUS"
+          fi
+
+      - name: Alert the owners via a GitHub issue (free, no SMTP / no password)
+        if: steps.scan.outputs.leaks == 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_SERVER_URL: ${{ github.server_url }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_ACTOR: ${{ github.actor }}
+          EVENT_NAME: ${{ github.event_name }}
+          BRANCH_NAME: ${{ github.ref_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          SCAN_KIND: history
+          HISTORY_SINCE: ${{ github.event.inputs.since }}
+          HISTORY_UNTIL: ${{ github.event.inputs.until }}
+          # v3: private central alert repo (variable + fine-grained token).
+          SECURITY_ALERTS_REPO: ${{ vars.SECURITY_ALERTS_REPO }}
+          SECURITY_ALERTS_TOKEN: ${{ secrets.SECURITY_ALERTS_TOKEN }}
+        run: python3 .github/scripts/secret_gate_issue.py gitleaks-report.json
+
+      - name: Email the security owner (optional — only if SMTP secrets are set)
+        if: steps.scan.outputs.leaks == 'true'
+        env:
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          ALERT_EMAIL_TO: ${{ secrets.ALERT_EMAIL_TO }}
+          EVENT_NAME: ${{ github.event_name }}
+          BRANCH_NAME: ${{ github.ref_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          SCAN_KIND: history
+          HISTORY_SINCE: ${{ github.event.inputs.since }}
+          HISTORY_UNTIL: ${{ github.event.inputs.until }}
+        run: python3 .github/scripts/secret_gate_email.py gitleaks-report.json
+
+      - name: Note the result (the audit never blocks or changes anything)
+        if: steps.scan.outputs.leaks == 'true'
+        run: |
+          # Deliberately generic AND deliberately green — this audit only
+          # notifies the security owners; it never fails the run, never blocks
+          # a merge and never touches the repository. Details are in the
+          # owners' private alert on purpose.
+          echo "::notice::🔎 The history audit finished and reported its findings to the security owners. Nothing was blocked or changed — this scan only notifies."

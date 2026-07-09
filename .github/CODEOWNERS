@@ -1,0 +1,23 @@
+# =============================================================================
+# Layer Security — code ownership of the protection itself
+# =============================================================================
+# These paths ARE the secret gate. Whoever can change them can weaken or
+# disable the protection, so they belong to the security owners (the same
+# people listed in .github/alert-recipients.txt).
+#
+# Two layers enforce this:
+#   1. ALWAYS ON: the secret-gate workflow blocks any push/PR that touches
+#      these paths unless the author is listed in alert-recipients.txt.
+#   2. OPTIONAL, for teams: in Settings → Branches → branch protection, tick
+#      "Require review from Code Owners" — then GitHub itself also demands the
+#      owner's approving review on every PR touching these paths.
+#      (Skip #2 if the owner is the repo's ONLY maintainer: an author cannot
+#      approve their own PR, so a solo owner would lock themselves out.)
+#
+# Replace the username below with your security owner/manager.
+# =============================================================================
+
+/.gitleaksignore    @afiksh
+/.gitleaks.toml     @afiksh
+/.github/           @afiksh
+/.githooks/         @afiksh

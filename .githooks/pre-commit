@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# =============================================================================
+# Layer Security — LAYER 2a: pre-commit hook (runs on the developer's machine)
+# =============================================================================
+# Git runs this automatically every time someone tries to `git commit` in this
+# repository. It scans exactly the changes being committed (the "staged"
+# changes) for secrets. If a secret is found, the commit is REFUSED before it
+# ever leaves the developer's machine — the safest possible place to stop it,
+# because nothing has been shared yet.
+#
+# This is the first line of defense. The GitHub Actions gate (secret-gate.yml)
+# is the second: it re-checks everything server-side, so even a machine
+# without this hook cannot get a secret merged.
+#
+# Installed by scripts/install-protection.sh
+# =============================================================================
+
+# Skip when there is nothing staged that git can scan (e.g. merge bookkeeping)
+if git diff --cached --quiet 2>/dev/null; then
+    exit 0
+fi
+
+if ! command -v gitleaks >/dev/null 2>&1; then
+    echo "" >&2
+    echo "❌ COMMIT BLOCKED — the secret scanner (gitleaks) is not installed." >&2
+    echo "" >&2
+    echo "   This repository requires every commit to be checked for leaked" >&2
+    echo "   API keys and passwords before it is accepted." >&2
+    echo "" >&2
+    echo "   Install it once (takes ~30 seconds):" >&2
+    echo "     macOS:          brew install gitleaks" >&2
+    echo "     Linux (deb):    https://github.com/gitleaks/gitleaks/releases" >&2
+    echo "     Windows:        winget install gitleaks  (or scoop/choco)" >&2
+    echo "" >&2
+    echo "   Then simply run your git commit again." >&2
+    exit 1
+fi
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+CONFIG_ARGS=()
+if [ -f "$REPO_ROOT/.gitleaks.toml" ]; then
+    CONFIG_ARGS=(--config "$REPO_ROOT/.gitleaks.toml")
+fi
+
+# --pre-commit --staged  = scan only what is about to be committed
+# --redact=85            = show just enough of the secret to recognize it
+gitleaks git --pre-commit --staged \
+    "${CONFIG_ARGS[@]}" \
+    --redact=85 --verbose --no-banner \
+    "$REPO_ROOT"
+STATUS=$?
+
+if [ $STATUS -ne 0 ]; then
+    echo "" >&2
+    echo "════════════════════════════════════════════════════════════" >&2
+    echo "🚨 COMMIT BLOCKED — a secret was detected in your changes" >&2
+    echo "════════════════════════════════════════════════════════════" >&2
+    echo "" >&2
+    echo "The lines listed above look like API keys, passwords or other" >&2
+    echo "credentials. Committing them would expose them to everyone with" >&2
+    echo "access to this repository — forever (git history is permanent)." >&2
+    echo "" >&2
+    echo "How to fix it:" >&2
+    echo "  1. Move the secret out of the code and into an environment" >&2
+    echo "     variable or a local .env file." >&2
+    echo "  2. Make sure .env is listed in .gitignore." >&2
+    echo "  3. Reference it from code, e.g.  os.environ[\"API_KEY\"]  (Python)" >&2
+    echo "     or  process.env.API_KEY  (Node.js)." >&2
+    echo "  4. Stage your fix (git add) and commit again." >&2
+    echo "" >&2
+    echo "False alarm? (e.g. an obviously fake example value)" >&2
+    echo "  • Ask your security owner to approve it — only they can, by adding" >&2
+    echo "    the finding's fingerprint to .gitleaksignore." >&2
+    echo "  • Do NOT add a gitleaks:allow comment yourself: the server treats" >&2
+    echo "    self-approval as a violation and blocks + reports it." >&2
+    echo "" >&2
+    echo "Note: bypassing this check will NOT get the code in — the same scan" >&2
+    echo "runs on GitHub itself, will reject the change, and the security" >&2
+    echo "owner is alerted by email with the full details." >&2
+    exit 1
+fi
+
+exit 0
